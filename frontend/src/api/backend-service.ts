@@ -25,7 +25,7 @@ export async function listEntries(
 
 export async function createEntry(
   key: string,
-  values: Record<string, string>,
+  values: Record<string, unknown>,
 ): Promise<ActionResult> {
   const response = await request(`/api/${key}`, {
     method: 'POST',

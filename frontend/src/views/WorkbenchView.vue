@@ -47,7 +47,7 @@
       </thead>
       <tbody>
         <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
-          <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
+          <td v-for="column in meta.fields" :key="column">{{ displayCell(column, row[column]) }}</td>
           <td>{{ row.status }}</td>
           <td class="row-actions">
             <button
@@ -70,12 +70,53 @@
       </tbody>
     </table></div>
 
+    <FundingMigrationPanel v-if="meta.key === 'funding'" />
+    <AnnualFundPanel v-if="meta.key === 'annual_report'" :tick="annualPanelTick" />
+
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
+        <p v-if="meta.key === 'funding'" class="amount-hint" data-testid="funding-amount-hint">
+          拨付金额支持旧表单文本（如 120000元、12.5万元、￥12,345.67）与新版分协议；
+          单位不明或换算到元后超过两位小数的存量会识别为「待核」，不会把无意义文本解释成零元。
+        </p>
         <label v-for="field in meta.fields" :key="field" class="create-field">
           <span>{{ field }}</span>
-          <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="meta.fields.slice(0, 3).includes(field)" />
+          <template v-if="meta.key === 'funding' && field === '拨付金额'">
+            <div class="amount-mode" data-testid="funding-amount-mode">
+              <label class="amount-mode-option">
+                <input v-model="fundingAmountMode" type="radio" value="text" data-testid="amount-mode-text" />
+                旧表单文本（如 120000元、12.5万元）
+              </label>
+              <label class="amount-mode-option">
+                <input v-model="fundingAmountMode" type="radio" value="fen" data-testid="amount-mode-fen" />
+                新版分协议（按元录入，精确到分）
+              </label>
+            </div>
+            <input
+              v-if="fundingAmountMode === 'text'"
+              v-model="createValues[field]"
+              :data-testid="`create-${field}`"
+              required
+              placeholder="支持元/万元、千分位与货币符号；单位不明将进入待核"
+            />
+            <input
+              v-else
+              v-model="fundingNewYuan"
+              type="number"
+              min="0"
+              step="0.01"
+              required
+              data-testid="create-拨付金额-fen"
+              placeholder="规范金额（元），如 150000.00"
+            />
+          </template>
+          <input
+            v-else
+            v-model="createValues[field]"
+            :data-testid="`create-${field}`"
+            :required="meta.fields.slice(0, 3).includes(field)"
+          />
         </label>
         <div class="page-actions">
           <button class="btn" type="button" @click="showCreate = false">取消</button>
@@ -104,6 +145,8 @@ import {
   runAction as applyAction,
 } from '@/api/backend-service'
 import type { EntryRow } from '@/data/types'
+import FundingMigrationPanel from '@/components/FundingMigrationPanel.vue'
+import AnnualFundPanel from '@/components/AnnualFundPanel.vue'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -115,6 +158,11 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+// 专项经费新建表单：旧文本模式 / 新版分协议（按元录入）模式
+const fundingAmountMode = ref<'text' | 'fen'>('text')
+const fundingNewYuan = ref('')
+// 年报新建后通知资金页面板刷新报告下拉
+const annualPanelTick = ref(0)
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -135,6 +183,19 @@ function resetFilters() {
   void reload()
 }
 
+/** 表格单元格渲染：新版金额协议对象在「拨付金额」列显示为可读的分/元文本。 */
+function displayCell(column: string, value: unknown): string {
+  if (value === null || value === undefined || value === '') return '—'
+  if (column === '拨付金额' && typeof value === 'object') {
+    const record = value as Record<string, unknown>
+    if (typeof record.amount_fen === 'number') {
+      return `${(record.amount_fen / 100).toFixed(2)} 元（新协议 ${record.amount_fen} 分）`
+    }
+    return JSON.stringify(value)
+  }
+  return String(value)
+}
+
 async function exportRows() {
   errorMessage.value = ''
   try {
@@ -146,6 +207,8 @@ async function exportRows() {
 
 function openCreate() {
   createValues.value = Object.fromEntries(meta.fields.map((field) => [field, '']))
+  fundingAmountMode.value = 'text'
+  fundingNewYuan.value = ''
   errorMessage.value = ''
   showCreate.value = true
 }
@@ -154,9 +217,22 @@ async function submitCreate() {
   creating.value = true
   errorMessage.value = ''
   try {
-    const result = await createEntry(meta.key, createValues.value)
+    const payloadValues: Record<string, unknown> = { ...createValues.value }
+    if (meta.key === 'funding' && fundingAmountMode.value === 'fen') {
+      const yuan = Number(fundingNewYuan.value)
+      if (!Number.isFinite(yuan) || yuan < 0) {
+        throw new Error('请输入合法的新版金额（元，非负）')
+      }
+      // 按十进制分四舍五入到整数分（输入框 step=0.01，正常无需舍入）
+      payloadValues['拨付金额'] = {
+        protocol: 'decimal-fen-v1',
+        amount_fen: Math.round(yuan * 100),
+      }
+    }
+    const result = await createEntry(meta.key, payloadValues)
     if (!result.ok) throw new Error(result.message)
     showCreate.value = false
+    annualPanelTick.value += 1
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '登记失败'
@@ -192,3 +268,33 @@ async function reload() {
 
 onMounted(reload)
 </script>
+
+<style scoped>
+.amount-hint {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  background: #f1f6f3;
+  border: 1px solid #cfdbd5;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: #50665e;
+}
+.amount-mode {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 0 8px;
+  font-size: 12px;
+  color: #50665e;
+}
+.amount-mode-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.amount-mode-option input {
+  width: auto;
+  min-height: auto;
+}
+</style>

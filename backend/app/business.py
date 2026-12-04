@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.store import store
+from app.funding_migration import build_funding_ledger
 
 # ---- 濒危等级映射 ----
 ENDANGER_LEVELS = ["安全", "关注", "濒危", "严重濒危", "已消失"]
@@ -205,13 +206,20 @@ def aggregate_annual_data(year: str) -> dict[str, Any]:
             "pending": sum(1 for r in rows if r.get("pending")),
         }
 
-    # 资金统计
-    funding_rows = store.rows("funding")
-    for r in funding_rows:
-        if r.get("status") == "已确认":
-            amt = r.get("拨付金额", 0)
-            if isinstance(amt, (int, float)):
-                total_funding += float(amt)
+    # 资金统计：年度报告与金额迁移对账凭单使用同一套十进制分规则。
+    # 只计已核拨且已核对的规范金额（按核拨号去重）；待核拨款逐条列出，绝不按零元处理。
+    ledger = build_funding_ledger(year)
+    total_funding = ledger["counted_total"]
+    funding_ledger_summary = {
+        "counted_fen": ledger["counted_fen"],
+        "counted_yuan": ledger["counted_yuan"],
+        "counted_disbursements": ledger["counted_disbursements"],
+        "pending_count": ledger["pending_count"],
+        "pending_approved_count": ledger["pending_approved_count"],
+        "pending_items": ledger["pending_items"],
+        "conflicts": ledger["conflicts"],
+        "duplicate_replays": len(ledger["duplicate_replays"]),
+    }
 
     # 濒危统计
     endanger_rows = store.rows("endangerment")
@@ -224,6 +232,7 @@ def aggregate_annual_data(year: str) -> dict[str, Any]:
         "total_modules": len(modules),
         "total_confirmed_records": total_confirmed,
         "total_funding": total_funding,
+        "funding_ledger": funding_ledger_summary,
         "endangered_items": endangered_count,
         "module_summary": summary,
     }

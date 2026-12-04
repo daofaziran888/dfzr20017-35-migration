@@ -69,6 +69,60 @@ npm run dev
 | 知识产权 | `rights` | 产权登记 | 权利类型、登记号、权利人 |
 | 年度报告 | `annual_report` | 年报档案 | 报告年度、完成事项、资金使用 |
 
+## 专项经费金额迁移对账（十进制分协议）
+
+`funding.拨付金额` 的存量有两种旧表示：数据库 JSON 数字（沿用「元」口径，如 `200000`、`12.5`）
+和旧表单录入文本（如 `120000元`、`12.5万元`、`￥12,345.67`、`待定`）。新协议把规范金额统一为
+**整数分（`amount_fen`，1 元 = 100 分）**，用 `Decimal` 精确换算，不做浮点取整。
+
+核心实现：
+
+| 文件 | 职责 |
+| --- | --- |
+| `backend/app/amounts.py` | 金额协议解析：JSON 数字 / 表单文本（含万元、千分位、中文大写）/ 新版协议对象；待核分类与旧格式投影 |
+| `backend/app/funding_migration.py` | 迁移对账凭单、到账凭证、幂等重放、冲突核查、读取模式回滚、实支台账、年报资金页关联 |
+| `backend/app/routers/funding_migration.py` | `/api/funding-migration/*` 与 `/api/annual_report/{id}/fund-page` 接口 |
+| `backend/tests/test_amount_migration.py` | 规约不变量与跨版本场景测试（41 条） |
+| `frontend/src/components/FundingMigrationPanel.vue` | 专项经费页：迁移、凭单、待核跟进、到账登记、回滚 |
+| `frontend/src/components/AnnualFundPanel.vue` | 年度报告页：资金页选择报告并关联对账凭单 |
+
+待核规则（命中即 `待核`，规范分额为空，**绝不把无意义文本解释成 0 元**）：
+
+- 纯数字文本没有单位标记 → `UNIT_UNCLEAR`，由经办人确认单位后落账；
+- 换算到元后超过两位小数、不能整除到分 → `TOO_MANY_DECIMALS`；
+- 空值、`待定`/`暂估`/`abc` 等无法解析 → `EMPTY_AMOUNT` / `UNPARSEABLE_TEXT`；
+- 负数或新版协议对象缺少 `amount_fen` → `NEGATIVE_AMOUNT` / `INVALID_AMOUNT`。
+
+关键接口：
+
+```text
+POST /api/funding-migration/run                 # 全量/单笔迁移，幂等可重放（空体=全量）
+GET  /api/funding-migration/vouchers            # 对账凭单清单（status/year/project/approval_no）
+GET  /api/funding-migration/vouchers/{no}       # 凭单详情：原提交值、规范分额、核查轨迹
+POST /api/funding-migration/vouchers/{no}/verify    # 经办人跟进：确认单位或录入规范元值
+POST /api/funding-migration/vouchers/{no}/reconcile # 冲突核查（basis=arrival 以到账凭证为准）
+POST /api/funding-migration/arrivals            # 登记实际到账凭证（receipt_no 幂等）
+GET  /api/funding-migration/expenditure?year=2026   # 实支台账：去重总额 + 待核具体拨款 + 冲突
+GET/POST /api/funding-migration/read-mode       # canonical（分协议）/ legacy（旧格式读取）
+POST /api/funding-migration/rollback            # 回滚旧读取（只切适配器，保留凭单/到账/核拨）
+GET  /api/annual_report/{report_id}/fund-page   # 年报资金页：已关联/候选凭单 + 同规则实支
+POST /api/annual_report/{report_id}/vouchers    # 关联凭单（幂等）
+DELETE /api/annual_report/{report_id}/vouchers/{voucher_no}
+```
+
+工作流与对账不变量：
+
+1. 经办人先在「专项经费」提交旧表单文本或新版分协议表单，并执行「核拨经费」（固化 `核拨号`）；
+2. 系统迁移存量生成**金额迁移对账凭单**，凭单单独保存用于年报的规范金额；业务记录的原始
+   `拨付金额` 与历史核拨始终可复阅，迁移不覆盖原值；
+3. 经办人在「年度报告」资金页选择年报并关联凭单；年报聚合 `/api/business/aggregate/{year}`
+   与年报登记备注均按同一分协议规则取数；
+4. 实支只计「已核拨（已确认）+ 已核对 + 冲突已核查」的拨款，按 `核拨号/登记编号` 去重：
+   兼容期重放同一已核拨号、同一到账凭证重放都只计一次；待核拨款逐条列示（项目、核拨号、
+   原录入值、原因），不计入总额；
+5. 新旧金额口径冲突时登记实际到账凭证，以到账金额完成核查；
+6. 回滚旧读取只切换读取适配器，不删除凭单/到账凭证/年报关联，也不修改或隐去此前核拨。
+
 ## 约定
 
 - 全部模块共享`frontend/src/views/WorkbenchView.vue|tsx`和一套资源路由。

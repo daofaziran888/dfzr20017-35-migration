@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -12,7 +14,20 @@ from app.config import settings
 from app.routers import ROUTERS
 from app.store import store
 
-app = FastAPI(title="非遗文化传承保护平台", version="1.0.0")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """启动时对 funding 存量执行一次幂等迁移补齐（不增加重放计数）。"""
+    try:
+        from app.funding_migration import migration_service
+        migration_service.ensure_migrated()
+    except Exception:
+        # 迁移是旁路对账能力，任何异常都不应阻止平台主服务启动
+        pass
+    yield
+
+
+app = FastAPI(title="非遗文化传承保护平台", version="1.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
